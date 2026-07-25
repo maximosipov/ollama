@@ -447,7 +447,15 @@ func (d DeviceInfo) updateVisibleDevicesEnv(env map[string]string, mustFilter bo
 	if existing {
 		v = v + ","
 	}
-	if d.FilterID != "" {
+	// GGML_VK_VISIBLE_DEVICES is a Vulkan-relative index, but FilterID is a
+	// global device index that also counts the CPU (and other-library) devices.
+	// On this Intel Mac (CPU=0, AMD Radeon=Vulkan0=global 1, UHD 630=Vulkan1=
+	// global 2) FilterID=1 selects the UHD iGPU, whose MoltenVK path emits
+	// gibberish. The post-filtered d.ID (0 for the kept discrete GPU) is the
+	// correct Vulkan-relative index. (mac-radeon-ai local patch.)
+	if d.Library == "Vulkan" {
+		v = v + d.ID
+	} else if d.FilterID != "" {
 		v = v + d.FilterID
 	} else {
 		v = v + d.ID
