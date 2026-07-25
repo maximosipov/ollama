@@ -1034,7 +1034,30 @@ func qwenVLServerArgs(modelArch string) []string {
 	case "qwen2vl", "qwen25vl", "qwen3vl", "qwen3vlmoe":
 		// Upstream mtmd warns that Qwen-VL needs at least 1024 image tokens for
 		// correct grounding/counting behavior; the GGUF metadata default is too low.
-		return []string{"--image-min-tokens", "1024"}
+		//
+		// mac-radeon-ai: this minimum is expensive on a thermally-limited laptop.
+		// It forces 1088 prompt tokens for a test image llama.cpp naturally encodes
+		// in 422 -- 2.6x the prefill compute per request. VRAM is unaffected (355 MiB
+		// compute buffers either way); the cost is heat. From a cool start, three
+		// consecutive requests measured 29.4 -> 26.6 -> 17.0 t/s at 1024, versus a
+		// steady 32.1 -> 32.0 -> 32.0 at 512, and one 1024 run segfaulted in image
+		// processing. OLLAMA_IMAGE_MIN_TOKENS makes the tradeoff explicit: lower it
+		// for less work per request (and lower effective resolution), or set 0 to
+		// omit the flag and use the GGUF default. Grounding accuracy is what is being
+		// traded away -- verify against a counting/OCR battery before lowering it.
+		// See results/phase-t2-vision.md.
+		minTokens := "1024"
+		if v := os.Getenv("OLLAMA_IMAGE_MIN_TOKENS"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				if n == 0 {
+					return nil
+				}
+				minTokens = v
+			} else {
+				slog.Warn("ignoring invalid OLLAMA_IMAGE_MIN_TOKENS", "value", v)
+			}
+		}
+		return []string{"--image-min-tokens", minTokens}
 	default:
 		return nil
 	}
