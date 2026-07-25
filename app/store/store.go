@@ -183,6 +183,11 @@ type Settings struct {
 	// CodexDesktopUsed records whether ChatGPT has successfully connected through Ollama.
 	// Only MarkCodexDesktopUsed updates it; SetSettings preserves the stored value.
 	CodexDesktopUsed bool
+
+	// GPUPercent specifies the share (0-100) of each model's layers to offload
+	// to the GPU (using OLLAMA_GPU_PERCENT). -1 means auto (let the scheduler
+	// decide); 0 forces CPU-only; 100 forces all layers onto the GPU.
+	GPUPercent int
 }
 
 // Keep in sync with CURRENT_ONBOARDING_VERSION in app/ui/app/src/lib/onboarding.ts.

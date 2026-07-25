@@ -594,6 +594,23 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				return false
 			}
 
+			// Global GPU-offload setting (desktop slider / OLLAMA_GPU_PERCENT):
+			// translate a model-agnostic percent into an absolute layer count now
+			// that the model's layer count is known. Only applies when the request
+			// did not set num_gpu explicitly (req.opts.NumGPU < 0 == auto).
+			if pct := envconfig.GPUPercent(); pct >= 0 && req.opts.NumGPU < 0 {
+				total := int(f.KV().BlockCount()) + 1 // repeating layers + output layer
+				switch {
+				case pct <= 0:
+					req.opts.NumGPU = 0 // CPU only
+				case pct >= 100:
+					req.opts.NumGPU = total // all layers
+				default:
+					req.opts.NumGPU = (total*pct + 50) / 100 // rounded to nearest layer
+				}
+				slog.Debug("applied OLLAMA_GPU_PERCENT", "percent", pct, "layers", req.opts.NumGPU, "total", total)
+			}
+
 			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
 			predicted := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
 			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, predicted, req.opts)

@@ -236,6 +236,10 @@ var (
 	SchedSpread = Bool("OLLAMA_SCHED_SPREAD")
 	// ContextLength sets the default context length
 	ContextLength = Uint("OLLAMA_CONTEXT_LENGTH", 0)
+	// GPUPercent sets the default share (0-100) of a model's layers to offload
+	// to the GPU when a request doesn't specify num_gpu. -1 (the default) means
+	// auto: let the scheduler decide. Wired from the desktop app's GPU slider.
+	GPUPercent = Int("OLLAMA_GPU_PERCENT", -1)
 	// Auth enables authentication between the Ollama client and server
 	UseAuth = Bool("OLLAMA_AUTH")
 	// EnableVulkan controls Vulkan backend discovery.
@@ -273,6 +277,22 @@ func Uint(key string, defaultValue uint) func() uint {
 				slog.Warn("invalid environment variable, using default", "key", key, "value", s, "default", defaultValue)
 			} else {
 				return uint(n)
+			}
+		}
+
+		return defaultValue
+	}
+}
+
+// Int returns a signed-integer environment variable reader. Unlike Uint it can
+// carry negative sentinels (e.g. -1 for "auto/unset") where 0 is a meaningful value.
+func Int(key string, defaultValue int) func() int {
+	return func() int {
+		if s := Var(key); s != "" {
+			if n, err := strconv.Atoi(s); err != nil {
+				slog.Warn("invalid environment variable, using default", "key", key, "value", s, "default", defaultValue)
+			} else {
+				return n
 			}
 		}
 
@@ -349,6 +369,7 @@ func AsMap() map[string]EnvVar {
 		"OLLAMA_SCHED_SPREAD":         {"OLLAMA_SCHED_SPREAD", SchedSpread(), "Always schedule model across all GPUs"},
 		"OLLAMA_CONTEXT_LENGTH":       {"OLLAMA_CONTEXT_LENGTH", ContextLength(), "Context length to use unless otherwise specified (default: 4k/32k/256k based on VRAM)"},
 		"OLLAMA_CREATE_REMOTE":        {"OLLAMA_CREATE_REMOTE", CreateRemote(), "Force model creation through the server API even when the server is local"},
+		"OLLAMA_GPU_PERCENT":          {"OLLAMA_GPU_PERCENT", GPUPercent(), "Percent (0-100) of a model's layers to offload to the GPU unless num_gpu is set; -1 = auto"},
 		"OLLAMA_EDITOR":               {"OLLAMA_EDITOR", Editor(), "Path to editor for interactive prompt editing (Ctrl+G)"},
 		"OLLAMA_REMOTES":              {"OLLAMA_REMOTES", Remotes(), "Allowed hosts for remote models (default \"ollama.com\")"},
 
