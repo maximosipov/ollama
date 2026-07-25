@@ -1,5 +1,6 @@
 import MessageList from "./MessageList";
 import ChatForm from "./ChatForm";
+import RawProtocol from "./RawProtocol";
 import { FileUpload } from "./FileUpload";
 import { DisplayStale } from "./DisplayStale";
 import { DisplayLogin } from "./DisplayLogin";
@@ -38,6 +39,9 @@ export default function Chat({ chatId }: { chatId: string }) {
   const shouldShowStaleDisplay = useShouldShowStaleDisplay(selectedModel);
   const dismissStaleModel = useDismissStaleModel();
   const { isHealthy } = useHealth();
+
+  // "chat" | "raw" -- the raw tab shows the wire protocol (see RawProtocol.tsx).
+  const [tab, setTab] = useState<"chat" | "raw">("chat");
 
   const [editingMessage, setEditingMessage] = useState<{
     content: string;
@@ -216,6 +220,39 @@ export default function Chat({ chatId }: { chatId: string }) {
         </div>
       ) : (
         <main className="flex h-screen w-full flex-col relative allow-context-menu select-none">
+          {/* layout.tsx renders an h-13 window-drag strip that is xl:fixed on macOS and
+              overlays the top of this area, swallowing mouse events. Scrolling content is
+              meant to pass under it, but buttons must clear it -- hence the xl-only offset
+              (on Windows that strip is xl:hidden, so no offset is needed). */}
+          <div
+            className={`flex-shrink-0 flex gap-1 border-b border-neutral-200 px-3 pt-2 dark:border-neutral-800 relative z-20 ${
+              isWindows ? "" : "xl:mt-13"
+            }`}
+          >
+            {(["chat", "raw"] as const).map((t) => (
+              <button
+                key={t}
+                onClick={() => setTab(t)}
+                className={`rounded-t-md px-3 py-1.5 text-sm ${
+                  tab === t
+                    ? "bg-neutral-100 font-medium text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
+                    : "text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200"
+                }`}
+              >
+                {t === "chat" ? "Chat" : "Raw protocol"}
+              </button>
+            ))}
+          </div>
+
+          {/* The chat panel stays mounted while the raw tab is open: unmounting it
+              would drop the scroll container ref and autoscroll state mid-stream. */}
+          <div
+            className={
+              tab === "chat"
+                ? "flex flex-1 flex-col min-h-0"
+                : "hidden"
+            }
+          >
           <section
             key={chatId} // This key forces React to recreate the element when chatId changes
             ref={containerRef}
@@ -273,6 +310,16 @@ export default function Chat({ chatId }: { chatId: string }) {
               onFilesReceived={handleFilesReceived}
             />
           </div>
+          </div>
+
+          {tab === "raw" && (
+            <div className="flex-1 min-h-0">
+              <RawProtocol
+                chatId={chatId === "new" ? "" : chatId}
+                active={true}
+              />
+            </div>
+          )}
         </main>
       )}
     </FileUpload>

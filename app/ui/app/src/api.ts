@@ -424,6 +424,34 @@ export async function* sendMessage(
   }
 }
 
+// One chat turn as it appeared on the wire between the desktop app and the ollama
+// server. Captured in Go (app/ui/protocol.go) because the browser never sees the LLM
+// protocol directly -- it only sees this app's re-encoded event stream.
+export interface ProtocolExchange {
+  id: string;
+  chat_id: string;
+  model: string;
+  at: string;
+  request: unknown; // the JSON body POSTed to /api/chat
+  rendered_prompt?: string; // the literal token sequence the model sees
+  prompt_err?: string;
+  chunks: unknown[]; // streamed api.ChatResponse values
+  truncated: number;
+  done_at?: string;
+}
+
+export async function getProtocol(
+  chatId?: string,
+): Promise<ProtocolExchange[]> {
+  const qs = chatId ? `?chatId=${encodeURIComponent(chatId)}` : "";
+  const response = await fetch(`${API_BASE}/api/v1/protocol${qs}`);
+  if (!response.ok) {
+    throw new Error("Failed to fetch protocol log");
+  }
+  const data = await response.json();
+  return data.exchanges ?? [];
+}
+
 export async function getSettings(): Promise<{
   settings: Settings;
 }> {
