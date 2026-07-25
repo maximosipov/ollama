@@ -263,6 +263,9 @@ func (s *Server) cmd(ctx context.Context) (*exec.Cmd, error) {
 	if settings.ContextLength > 0 {
 		env["OLLAMA_CONTEXT_LENGTH"] = strconv.Itoa(settings.ContextLength)
 	}
+	if settings.GPUPercent >= 0 {
+		env["OLLAMA_GPU_PERCENT"] = strconv.Itoa(settings.GPUPercent)
+	}
 	if cloudDisabled {
 		env["OLLAMA_NO_CLOUD"] = "1"
 	} else {

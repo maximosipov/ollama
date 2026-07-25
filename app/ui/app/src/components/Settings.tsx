@@ -21,6 +21,8 @@ import {
   WrenchIcon,
   CloudIcon,
   CogIcon,
+  CpuChipIcon,
+  ArrowLeftIcon,
   ArrowDownTrayIcon,
   ArrowPathIcon,
   Squares2X2Icon,
@@ -339,8 +341,12 @@ export default function Settings() {
           [field]: value,
         });
 
-        // If context length is being changed, show restart message
-        if (field === "ContextLength" && value !== settings.ContextLength) {
+        // Context length and GPU offload are applied to the managed server at
+        // launch, so changing them restarts it — surface that to the user.
+        if (
+          (field === "ContextLength" && value !== settings.ContextLength) ||
+          (field === "GPUPercent" && value !== settings.GPUPercent)
+        ) {
           setRestartMessage(true);
           // Hide restart message after 3 seconds
           window.setTimeout(
@@ -368,6 +374,22 @@ export default function Settings() {
       throw error;
     } finally {
       setShowAppsInMenuPending(false);
+    }
+  };
+
+  const handleResetToDefaults = () => {
+    if (settings) {
+      const defaultSettings = new SettingsType({
+        Expose: false,
+        Browser: false,
+        Models: "",
+        Agent: false,
+        Tools: false,
+        ContextLength: 0,
+        GPUPercent: -1,
+        AutoUpdateEnabled: true,
+      });
+      updateSettingsMutation.mutate(defaultSettings);
     }
   };
 
@@ -770,6 +792,37 @@ export default function Settings() {
                           { value: 65536, label: "64k" },
                           { value: 131072, label: "128k" },
                           { value: 262144, label: "256k" },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </Field>
+
+              {/* GPU Offload */}
+              <Field>
+                <div className="flex items-start space-x-3">
+                  <CpuChipIcon className="mt-1 h-5 w-5 flex-shrink-0 text-black dark:text-neutral-100" />
+                  <div className="w-full">
+                    <Label>GPU offload</Label>
+                    <Description>
+                      How much of each model runs on the GPU. Auto lets Ollama
+                      decide; lower values shift work to the CPU. Applies when a
+                      request doesn&apos;t set its own num_gpu.
+                    </Description>
+                    <div className="mt-3">
+                      <Slider
+                        value={settings.GPUPercent ?? -1}
+                        onChange={(value) => {
+                          handleChange("GPUPercent", value);
+                        }}
+                        options={[
+                          { value: -1, label: "Auto" },
+                          { value: 0, label: "CPU" },
+                          { value: 25, label: "25%" },
+                          { value: 50, label: "50%" },
+                          { value: 75, label: "75%" },
+                          { value: 100, label: "All" },
                         ]}
                       />
                     </div>
