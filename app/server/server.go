@@ -271,6 +271,33 @@ func (s *Server) cmd(ctx context.Context) (*exec.Cmd, error) {
 	} else {
 		env["OLLAMA_NO_CLOUD"] = "0"
 	}
+
+	// Vulkan/MoltenVK runtime environment for the bundled Radeon build. Each is a
+	// default: an existing value in the inherited environment wins, so a user can
+	// still override any of these when launching the app from a shell.
+	setDefault := func(k, v string) {
+		if _, ok := env[k]; !ok && v != "" {
+			env[k] = v
+		}
+	}
+	// Point the Vulkan loader at the MoltenVK ICD we ship inside the bundle, resolved
+	// from the server binary's own directory -- never a hardcoded /usr/local path.
+	icd := filepath.Join(filepath.Dir(s.bin), "vulkan", "MoltenVK_icd.json")
+	if _, err := os.Stat(icd); err == nil {
+		setDefault("VK_ICD_FILENAMES", icd)
+	}
+	// LOAD-BEARING. Without this ggml enumerates both GPUs, and because the Intel UHD 630
+	// advertises 32 GiB against the Radeon's 4 GiB the scheduler sends anything that does
+	// not fit 4 GiB to the UHD -- whose MoltenVK path emits gibberish or aborts the runner
+	// outright (HTTP 500). ollama's own integrated-GPU filter never fires on this platform.
+	// See results/phase-o3-models.md in the mac-radeon-ai repo.
+	setDefault("GGML_VK_VISIBLE_DEVICES", "0")
+	// Flash attention measures 3.6x slower on MoltenVK/RDNA1.
+	setDefault("OLLAMA_FLASH_ATTENTION", "0")
+	// Qwen-VL image tokens: upstream's 1024 minimum is 2.6x the prefill work of llama.cpp's
+	// natural 422 and collapses sustained generation on this thermally-limited laptop.
+	// See results/phase-t2-vision.md.
+	setDefault("OLLAMA_IMAGE_MIN_TOKENS", "512")
 	cmd.Env = []string{}
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
