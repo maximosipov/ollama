@@ -289,6 +289,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/create-chat", handle(s.createChat))
 	mux.Handle("PUT /api/v1/chat/{id}/rename", handle(s.renameChat))
 
+	mux.Handle("GET /api/v1/protocol", handle(s.getProtocol))
 	mux.Handle("GET /api/v1/inference-compute", handle(s.getInferenceCompute))
 	mux.Handle("POST /api/v1/model/upstream", handle(s.modelUpstream))
 	mux.Handle("GET /api/v1/settings", handle(s.getSettings))
@@ -991,7 +992,15 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 
+		// Raw-protocol capture for the debug tab (see protocol.go). Best-effort: it must
+		// never block or fail the actual chat. The rendered prompt is fetched *after* the
+		// turn completes, not before -- doing it first would delay every first token by a
+		// round-trip, and on a cold model the render call has to wait out the whole model
+		// load (measured 9.2s for gemma-e2b), which is slower than the timeout.
+		exch := protocol.begin(cid, req.Model, chatReq)
+
 		err = c.Chat(ctx, chatReq, func(res api.ChatResponse) error {
+			protocol.addChunk(exch, res)
 			if loading {
 				// Remove the loading indicator on first token
 				cancelLoading()
@@ -1276,6 +1285,8 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 			}
 			return nil
 		})
+		s.capturePrompt(ctx, c, chatReq, exch)
+		protocol.end(exch)
 		if err != nil {
 			s.log().Error("chat stream error", "error", err)
 			errorEvent := s.getError(err)
