@@ -42,14 +42,38 @@ Requires `go` >= 1.26 and Node/npm for the desktop UI build.
 ### 1a. Get the Vulkan-fixed llama.cpp source
 
 The [llama.cpp fork, same branch name](https://github.com/maximosipov/llama.cpp/tree/macbook-pro-2019-radeon-5500m-4gb)
-carries the actual GPU correctness fixes (MoltenVK/RDNA1 matmul + SSM_SCAN/
-GATED_DELTA_NET). ollama needs its own model-loader compat patches applied on
-top — keep a pristine copy and a separate working copy so the pristine one
-stays reusable for plain llama.cpp builds:
+carries the GPU correctness fixes (MoltenVK/RDNA1 matmul + SSM_SCAN/
+GATED_DELTA_NET), branched off llama.cpp's own master tip. ollama vendors a
+**specific pinned commit** of llama.cpp (recorded in this repo's
+`LLAMA_CPP_VERSION`) and carries its own model-loader compat patches
+(`llama/compat/*.patch`) written against that exact commit — since llama.cpp's
+master moves fast, those compat patches do **not** apply cleanly against the
+`macbook-pro-2019-radeon-5500m-4gb` branch tip (verified: a few days of
+upstream drift in `llama-model-loader.cpp` is enough to break the match).
+
+So: clone the fork, then build the *ollama-compatible* base by checking out
+ollama's pinned commit (still from this same fork — the commit is reachable
+from its history regardless of which branch you started on) and
+cherry-picking just the 3 fix commits onto it, rather than branching from the
+`macbook-pro-2019-radeon-5500m-4gb` tip directly:
 
 ```sh
 git clone --branch macbook-pro-2019-radeon-5500m-4gb https://github.com/maximosipov/llama.cpp.git llama.cpp-radeon
 git clone --branch macbook-pro-2019-radeon-5500m-4gb https://github.com/maximosipov/ollama.git ollama-radeon
+
+cd llama.cpp-radeon
+LLAMA_TAG="$(cat ../ollama-radeon/LLAMA_CPP_VERSION)"
+LLAMA_SHA="$(git ls-remote https://github.com/ggml-org/llama.cpp.git "refs/tags/$LLAMA_TAG" | cut -f1)"
+git fetch origin "$LLAMA_SHA" --quiet 2>/dev/null || git fetch https://github.com/ggml-org/llama.cpp.git "$LLAMA_SHA" --quiet
+git checkout -b radeon-for-ollama "$LLAMA_SHA"
+# The 3 fix commits from the macbook-pro branch, oldest first (explicit SHAs --
+# a commit-message grep is not safe here, upstream llama.cpp history has its own
+# unrelated "vulkan: fix ..." commits that would also match). If ollama bumps its
+# pinned llama.cpp far enough that these no longer cherry-pick cleanly, the fixes
+# are narrow (ggml-vulkan.cpp + 2 .comp shaders) -- diff them by hand from the
+# macbook-pro-2019-radeon-5500m-4gb branch and re-apply.
+git cherry-pick 7847fca13 595936bcd a91f29c5f
+cd ..
 
 cp -R llama.cpp-radeon llama.cpp-radeon-ollama
 ( cd llama.cpp-radeon-ollama && \
