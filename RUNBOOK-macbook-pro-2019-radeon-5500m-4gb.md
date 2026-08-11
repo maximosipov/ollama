@@ -23,11 +23,28 @@ below), plus two desktop UI features:
 - **Raw-protocol chat tab** — a debug view of the literal `/api/chat` request,
   rendered prompt, and streamed response for whatever model you're running.
 
+The GPU correctness and performance work itself lives in the
+[llama.cpp fork](https://github.com/maximosipov/llama.cpp/tree/macbook-pro-2019-radeon-5500m-4gb),
+whose commits step 1a cherry-picks into the runner ollama builds.
+
 ## Why Vulkan, not Metal
 
 ggml's Metal backend re-reads model weights over PCIe every token on an Intel
 Mac with a discrete (non-unified-memory) GPU — Vulkan/MoltenVK keeps weights
 resident on the GPU instead. All builds below explicitly disable Metal.
+
+Official macOS Ollama also ships **no Vulkan runner at all**, so on this machine
+the Radeon shows up as `id=cpu` ([ollama#13127](https://github.com/ollama/ollama/issues/13127))
+and you get CPU speeds. This branch builds the runner upstream doesn't ship.
+
+## Requires MoltenVK >= 1.4.2
+
+Up to 1.4.1, MoltenVK reported `subgroupSize 64` on AMD Macs while Metal runs
+32-wide SIMD groups, so every subgroup reduction spanned the wrong lane count.
+That is the root cause behind the matmul corruption and the NaN in the hybrid
+model shaders. `brew list --versions molten-vk` must report >= 1.4.2; the
+llama.cpp fixes gate their workarounds on `driverVersion` so older drivers still
+work, but the flash-attention and quantized-KV gains need 1.4.2.
 
 ## Dependencies (Homebrew)
 
@@ -41,21 +58,15 @@ Requires `go` >= 1.26 and Node/npm for the desktop UI build.
 
 ### 1a. Get the Vulkan-fixed llama.cpp source
 
-The [llama.cpp fork, same branch name](https://github.com/maximosipov/llama.cpp/tree/macbook-pro-2019-radeon-5500m-4gb)
-carries the GPU correctness fixes (MoltenVK/RDNA1 matmul + SSM_SCAN/
-GATED_DELTA_NET), branched off llama.cpp's own master tip. ollama vendors a
-**specific pinned commit** of llama.cpp (recorded in this repo's
+ollama vendors a **specific pinned commit** of llama.cpp (recorded in this repo's
 `LLAMA_CPP_VERSION`) and carries its own model-loader compat patches
-(`llama/compat/*.patch`) written against that exact commit — since llama.cpp's
+(`llama/compat/*.patch`) written against that exact commit. Since llama.cpp's
 master moves fast, those compat patches do **not** apply cleanly against the
-`macbook-pro-2019-radeon-5500m-4gb` branch tip (verified: a few days of
-upstream drift in `llama-model-loader.cpp` is enough to break the match).
+fork's `macbook-pro-2019-radeon-5500m-4gb` branch tip — a few days of upstream
+drift in `llama-model-loader.cpp` is enough to break the match.
 
-So: clone the fork, then build the *ollama-compatible* base by checking out
-ollama's pinned commit (still from this same fork — the commit is reachable
-from its history regardless of which branch you started on) and
-cherry-picking just the 3 fix commits onto it, rather than branching from the
-`macbook-pro-2019-radeon-5500m-4gb` tip directly:
+So: check out ollama's pinned commit and cherry-pick the fix commits onto it,
+rather than branching from the fork's tip.
 
 ```sh
 git clone --branch macbook-pro-2019-radeon-5500m-4gb https://github.com/maximosipov/llama.cpp.git llama.cpp-radeon
@@ -64,21 +75,40 @@ git clone --branch macbook-pro-2019-radeon-5500m-4gb https://github.com/maximosi
 cd llama.cpp-radeon
 LLAMA_TAG="$(cat ../ollama-radeon/LLAMA_CPP_VERSION)"
 LLAMA_SHA="$(git ls-remote https://github.com/ggml-org/llama.cpp.git "refs/tags/$LLAMA_TAG" | cut -f1)"
-git fetch origin "$LLAMA_SHA" --quiet 2>/dev/null || git fetch https://github.com/ggml-org/llama.cpp.git "$LLAMA_SHA" --quiet
+git fetch https://github.com/ggml-org/llama.cpp.git "$LLAMA_SHA"
 git checkout -b radeon-for-ollama "$LLAMA_SHA"
-# The 3 fix commits from the macbook-pro branch, oldest first (explicit SHAs --
-# a commit-message grep is not safe here, upstream llama.cpp history has its own
-# unrelated "vulkan: fix ..." commits that would also match). If ollama bumps its
-# pinned llama.cpp far enough that these no longer cherry-pick cleanly, the fixes
-# are narrow (ggml-vulkan.cpp + 2 .comp shaders) -- diff them by hand from the
-# macbook-pro-2019-radeon-5500m-4gb branch and re-apply.
-git cherry-pick 7847fca13 595936bcd a91f29c5f
+
+# The fix commits from the macbook-pro branch, oldest first. Explicit SHAs -- a
+# commit-message grep is not safe here, upstream llama.cpp history has its own
+# unrelated "vulkan: fix ..." commits that would also match. If a future
+# LLAMA_CPP_VERSION bump makes these stop applying, the changes are narrow
+# (ggml-vulkan.cpp + 3 .comp shaders) -- diff them by hand and re-apply.
+git cherry-pick 7847fca13 595936bcd a91f29c5f \
+                acb45b872 8cbd19056 8e8d7fb26 16ea5d8e7 e629266a1 2707498b9
+git submodule update --init --recursive --depth 1
 cd ..
 
 cp -R llama.cpp-radeon llama.cpp-radeon-ollama
 ( cd llama.cpp-radeon-ollama && \
   git apply ../ollama-radeon/llama/compat/*.patch ../ollama-radeon/llama/compat/models/*.patch )
 ```
+
+What those nine commits are, in order:
+
+| Commit | What it does |
+|---|---|
+| `7847fca13` | matmul subgroup correctness on MoltenVK (RDNA1 + older Intel iGPUs) |
+| `595936bcd` | NaN `SSM_SCAN` / `GATED_DELTA_NET` — hybrid/state-space models |
+| `a91f29c5f` | diagnostic env knobs (opt-in, no default change) |
+| `acb45b872` | disable subgroup clustered ops — fixes the q8_1 activation quantizer |
+| `8cbd19056` | enable emulated integer dot for matmul: **+68% prefill** |
+| `8e8d7fb26` | flash-attention subgroup diagnostic knob (superseded by the next one) |
+| `16ea5d8e7` | **run flash attention on the GPU** — it was silently falling back to CPU |
+| `e629266a1` | guard the broken q8_0 `mul_mat_vecq` path |
+| `2707498b9` | trust MoltenVK subgroups from 1.4.2 onwards |
+
+Verified: all nine cherry-pick cleanly onto `b10091`, and ollama's compat patches
+still apply on top.
 
 ### 1b. Build
 
@@ -90,8 +120,9 @@ P="$(brew --prefix)"
 # so a "Vulkan SDK" layout of symlinks is how you point it at MoltenVK instead
 # of patching ollama's CMake. FindVulkan honors $VULKAN_SDK.
 mkdir -p vulkan-sdk/include vulkan-sdk/lib vulkan-sdk/bin
-ln -sfn "$P/opt/vulkan-headers/include/vulkan" vulkan-sdk/include/vulkan
-ln -sfn "$P/opt/spirv-headers/include/spirv"   vulkan-sdk/include/spirv
+ln -sfn "$P/opt/vulkan-headers/include/vulkan"   vulkan-sdk/include/vulkan
+ln -sfn "$P/opt/vulkan-headers/include/vk_video" vulkan-sdk/include/vk_video
+ln -sfn "$P/opt/spirv-headers/include/spirv"     vulkan-sdk/include/spirv
 ln -sfn "$P/opt/vulkan-loader/lib/libvulkan.dylib" vulkan-sdk/lib/libvulkan.dylib
 ln -sfn "$P/opt/vulkan-loader/lib/libvulkan.1.dylib" vulkan-sdk/lib/libvulkan.1.dylib
 ln -sfn "$P/opt/shaderc/bin/glslc"             vulkan-sdk/bin/glslc
@@ -106,11 +137,18 @@ cmake -B build \
   -DCMAKE_BUILD_TYPE=Release
 
 cmake --build build --config Release --parallel "$(sysctl -n hw.ncpu)"
+
+# The CMake build produces the runner payload under build/lib/ollama; the CLI
+# binary itself is a plain go build.
+CGO_ENABLED=1 go build -o build/ollama .
 ```
 
-The `ollama` binary and its runner payload land under `build/` (search
-`find build -name ollama -type f`, or check for a top-level `ollama` binary if
-your cmake version symlinks it out).
+Gate — the Vulkan runner must exist and carry no Metal:
+
+```sh
+find build -name "*ggml-vulkan*"                       # expect build/lib/ollama/vulkan/libggml-vulkan.so
+otool -L build/lib/ollama/vulkan/libggml-vulkan.so | grep -i metal   # expect no output
+```
 
 ### 1c. Run
 
@@ -118,8 +156,9 @@ your cmake version symlinks it out).
 export VK_ICD_FILENAMES="$(brew --prefix)/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json"
 export DYLD_LIBRARY_PATH="$(brew --prefix)/opt/molten-vk/lib:$(brew --prefix)/opt/vulkan-loader/lib:${DYLD_LIBRARY_PATH:-}"
 export OLLAMA_VULKAN=1
-export OLLAMA_FLASH_ATTENTION=0        # measured 3.6x slower on MoltenVK/RDNA1
 export GGML_VK_VISIBLE_DEVICES=0       # see "load-bearing" note above — pin the discrete GPU
+export OLLAMA_FLASH_ATTENTION=1        # see below — this reverses the old advice
+export OLLAMA_IMAGE_MIN_TOKENS=512     # vision models only
 export OLLAMA_HOST=127.0.0.1:11434     # or any port that doesn't collide with another install
 
 ./build/ollama serve &
@@ -127,6 +166,14 @@ export OLLAMA_HOST=127.0.0.1:11434     # or any port that doesn't collide with a
 ./build/ollama run qwen3:1.7b "How much is 20+34?"
 ./build/ollama ps                      # confirm PROCESSOR shows GPU, not CPU
 ```
+
+**On `OLLAMA_FLASH_ATTENTION`.** Earlier revisions of this file said `0`,
+"measured 3.6x slower on MoltenVK/RDNA1". That measurement was real but the
+explanation was wrong: `FLASH_ATTN_EXT` was *unsupported* on Vulkan for AMD Macs,
+so ggml was silently running every attention op on the **CPU** — the 3.6x was the
+round trip, not a slow kernel. Commit `16ea5d8e7` routes the scalar shader
+through its subgroup-free path, flash attention runs on the GPU, and it becomes
+the faster option for decode. It is also what makes quantized KV usable at all.
 
 ### 1d. Verify the GPU-offload percent control
 
@@ -220,7 +267,9 @@ means Gatekeeper blocks the first launch otherwise.
 ## Verify
 
 - **CLI**: `./build/ollama ps` shows the AMD Radeon (not the integrated GPU) as
-  PROCESSOR, and a text prompt returns coherent, non-garbled output.
+  PROCESSOR at 100% GPU, and a text prompt returns coherent, non-garbled output.
+- **Device pin**: the serve log must show `inference compute ... "AMD Radeon Pro
+  5500M" ... total="4.0 GiB"`. `id=cpu` means the Vulkan runner wasn't found.
 - **GPU slider**: in the desktop app's Settings, the "GPU offload" slider has
   Auto/CPU/25/50/75/All stops; moving it and re-running a prompt should shift
   `ollama ps`'s CPU/GPU split accordingly.
@@ -230,3 +279,12 @@ means Gatekeeper blocks the first launch otherwise.
 - **Regression check for the device-index fix**: if your Mac has more than one
   Vulkan-visible device, confirm `ollama ps` reports the *discrete* GPU as
   PROCESSOR, not an integrated GPU that happens to report more "VRAM".
+
+Reference points measured on this machine:
+
+| Workload | Result |
+|---|---|
+| Qwen3-1.7B text generation | ~67 tok/s, 100% GPU (CPU fallback: 24 tok/s) |
+| Qwen3-VL-4B vision, `OLLAMA_IMAGE_MIN_TOKENS=512` | 32 tok/s, 4/4 grounded |
+| Qwen3-VL-4B vision, upstream default (1024) | 8.3–15.3 tok/s, decays across requests |
+| VRAM, Qwen3-VL-4B | ~3.2–3.6 GiB of 4080 MiB, no CPU spill |
