@@ -83,32 +83,34 @@ git checkout -b radeon-for-ollama "$LLAMA_SHA"
 # unrelated "vulkan: fix ..." commits that would also match. If a future
 # LLAMA_CPP_VERSION bump makes these stop applying, the changes are narrow
 # (ggml-vulkan.cpp + 3 .comp shaders) -- diff them by hand and re-apply.
-git cherry-pick 7847fca13 595936bcd a91f29c5f \
-                acb45b872 8cbd19056 8e8d7fb26 16ea5d8e7 e629266a1 2707498b9
+git cherry-pick 70eba8d88 4e95db0af eed919072 b89dfc7d9 06cacfa2b \
+                6cb05e920 46dd694fb 8f9c65cec ee68acdb2 35955f2b3
 git submodule update --init --recursive --depth 1
 cd ..
 
 cp -R llama.cpp-radeon llama.cpp-radeon-ollama
-( cd llama.cpp-radeon-ollama && \
-  git apply ../ollama-radeon/llama/compat/*.patch ../ollama-radeon/llama/compat/models/*.patch )
+( cd llama.cpp-radeon-ollama && git apply ../ollama-radeon/llama/compat/001-llama-cpp-hooks.patch )
 ```
 
-What those nine commits are, in order:
+What those ten commits are, in order:
 
 | Commit | What it does |
 |---|---|
-| `7847fca13` | matmul subgroup correctness on MoltenVK (RDNA1 + older Intel iGPUs) |
-| `595936bcd` | NaN `SSM_SCAN` / `GATED_DELTA_NET` — hybrid/state-space models |
-| `a91f29c5f` | diagnostic env knobs (opt-in, no default change) |
-| `acb45b872` | disable subgroup clustered ops — fixes the q8_1 activation quantizer |
-| `8cbd19056` | enable emulated integer dot for matmul: **+68% prefill** |
-| `8e8d7fb26` | flash-attention subgroup diagnostic knob (superseded by the next one) |
-| `16ea5d8e7` | **run flash attention on the GPU** — it was silently falling back to CPU |
-| `e629266a1` | guard the broken q8_0 `mul_mat_vecq` path |
-| `2707498b9` | trust MoltenVK subgroups from 1.4.2 onwards |
+| `70eba8d88` | matmul subgroup correctness on MoltenVK (RDNA1 + older Intel iGPUs) |
+| `4e95db0af` | NaN `SSM_SCAN` / `GATED_DELTA_NET` — hybrid/state-space models |
+| `eed919072` | diagnostic env knobs (opt-in, no default change) |
+| `b89dfc7d9` | disable subgroup clustered ops — fixes the q8_1 activation quantizer |
+| `06cacfa2b` | enable emulated integer dot for matmul: **+68% prefill** |
+| `6cb05e920` | flash-attention subgroup diagnostic knob (superseded by the next one) |
+| `46dd694fb` | **run flash attention on the GPU** — it was silently falling back to CPU |
+| `8f9c65cec` | guard the broken q8_0 `mul_mat_vecq` path |
+| `ee68acdb2` | trust MoltenVK subgroups from 1.4.2 onwards |
+| `35955f2b3` | keep q8_0 off the flash-attention MMQ path |
 
-Verified: all nine cherry-pick cleanly onto `b10091`, and ollama's compat patches
-still apply on top.
+Verified on 2026-12-12: all ten cherry-pick cleanly onto `b13085`, and ollama's compat
+patch still applies on top. The SHAs are from the llama.cpp fork's branch
+`radeon-rebased-2026-12-11` (based on `2fff9e6ba`), which must be pushed to the fork
+before this recipe works from a fresh clone.
 
 ### 1b. Build
 
@@ -131,9 +133,12 @@ export VULKAN_SDK="$PWD/vulkan-sdk"
 
 export OLLAMA_LLAMA_CPP_SOURCE="$PWD/../llama.cpp-radeon-ollama"
 
+# The source above is already patched; without SKIP_COMPAT_PATCH ollama neither applies
+# the patch to an OLLAMA_LLAMA_CPP_SOURCE tree nor links the compat sources.
 cmake -B build \
   -DOLLAMA_LLAMA_BACKENDS="vulkan" \
   -DGGML_METAL=OFF \
+  -DOLLAMA_LLAMA_CPP_SKIP_COMPAT_PATCH=ON \
   -DCMAKE_BUILD_TYPE=Release
 
 cmake --build build --config Release --parallel "$(sysctl -n hw.ncpu)"
