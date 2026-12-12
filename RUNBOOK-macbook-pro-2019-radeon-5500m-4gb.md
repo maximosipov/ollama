@@ -162,6 +162,7 @@ export VK_ICD_FILENAMES="$(brew --prefix)/opt/molten-vk/etc/vulkan/icd.d/MoltenV
 export DYLD_LIBRARY_PATH="$(brew --prefix)/opt/molten-vk/lib:$(brew --prefix)/opt/vulkan-loader/lib:${DYLD_LIBRARY_PATH:-}"
 export OLLAMA_VULKAN=1
 export GGML_VK_VISIBLE_DEVICES=0       # see "load-bearing" note above — pin the discrete GPU
+export GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1  # the fork's emulated int dot is 1.5-3x slower prefill on current llama.cpp
 export OLLAMA_FLASH_ATTENTION=1        # see below — this reverses the old advice
 export OLLAMA_IMAGE_MIN_TOKENS=512     # vision models only
 export OLLAMA_HOST=127.0.0.1:11434     # or any port that doesn't collide with another install
