@@ -22,15 +22,14 @@ import {
   CloudIcon,
   CogIcon,
   CpuChipIcon,
-  ArrowLeftIcon,
   ArrowDownTrayIcon,
   ArrowPathIcon,
-  Squares2X2Icon,
 } from "@heroicons/react/20/solid";
 import { Settings as SettingsType } from "@/gotypes";
 import { isWindowsPlatform } from "@/lib/platform";
 import { settingsMutationScope } from "@/lib/settingsMutationScope";
 import { useUser } from "@/hooks/useUser";
+import { invalidateDesktopModels } from "@/lib/desktopModels";
 import { useCloudStatus } from "@/hooks/useCloudStatus";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useBlocker } from "@tanstack/react-router";
@@ -60,11 +59,9 @@ function AnimatedDots() {
 interface SettingsDefaultsActions {
   updateSettings: (settings: SettingsType) => Promise<unknown>;
   updateCloud: (enabled: boolean) => Promise<unknown>;
-  updateShowAppsInMenu: (visible: boolean) => Promise<unknown>;
   resetChatGPTModels: () => Promise<boolean>;
   resetClaudeMappings: () => Promise<boolean>;
   currentSettings: SettingsType;
-  currentShowAppsInMenu: boolean;
   cloudSource: CloudStatusSource;
   onSaved: () => void;
 }
@@ -80,11 +77,9 @@ const savedConfirmationDuration = 3000;
 export async function applySettingsDefaults({
   updateSettings,
   updateCloud,
-  updateShowAppsInMenu,
   resetChatGPTModels,
   resetClaudeMappings,
   currentSettings,
-  currentShowAppsInMenu,
   cloudSource,
   onSaved,
 }: SettingsDefaultsActions): Promise<void> {
@@ -105,13 +100,11 @@ export async function applySettingsDefaults({
         Agent: false,
         Tools: false,
         ContextLength: currentSettings.ContextLength,
+        GPUPercent: -1,
         AutoUpdateEnabled: true,
       }),
     );
     rollbacks.push(() => updateSettings(currentSettings));
-
-    await updateShowAppsInMenu(true);
-    rollbacks.push(() => updateShowAppsInMenu(currentShowAppsInMenu));
 
     // Reset app-specific model settings only after the rest of the page has
     // succeeded, because those native profile changes cannot be rolled back
@@ -144,8 +137,6 @@ export default function Settings() {
   const queryClient = useQueryClient();
   const [showSaved, setShowSaved] = useState(false);
   const [restartMessage, setRestartMessage] = useState(false);
-  const [showAppsInMenu, setShowAppsInMenuState] = useState(true);
-  const [showAppsInMenuPending, setShowAppsInMenuPending] = useState(false);
   const [resettingToDefaults, setResettingToDefaults] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
   const [hasClaudeDraftChanges, setHasClaudeDraftChanges] = useState(false);
@@ -165,7 +156,6 @@ export default function Settings() {
     isAuthenticated,
     refreshUser,
     isRefreshing,
-    refetchUser,
     fetchConnectUrl,
     isLoading,
     disconnectUser,
@@ -269,6 +259,7 @@ export default function Settings() {
     },
     onSettled: (_status, _error, request) => {
       if (request.requestId !== latestCloudRequestId) return;
+      void invalidateDesktopModels();
       queryClient.invalidateQueries({ queryKey: ["models"] });
       queryClient.invalidateQueries({ queryKey: ["cloudStatus"] });
     },
@@ -278,19 +269,6 @@ export default function Settings() {
     const requestId = ++latestCloudRequestId;
     return updateCloudMutation.mutateAsync({ enabled, requestId });
   };
-
-  useEffect(() => {
-    refetchUser();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    window
-      .getShowAppsInMenu?.()
-      .then(setShowAppsInMenuState)
-      .catch((error) =>
-        console.error("Failed to load menu app visibility:", error),
-      );
-  }, []);
 
   useEffect(() => {
     const handleFocus = () => {
@@ -363,44 +341,6 @@ export default function Settings() {
     [settings, showSavedConfirmation, updateSettingsMutation],
   );
 
-  const updateShowAppsInMenuVisibility = async (checked: boolean) => {
-    const previous = showAppsInMenu;
-    setShowAppsInMenuState(checked);
-    setShowAppsInMenuPending(true);
-    try {
-      await window.setShowAppsInMenu?.(checked);
-    } catch (error) {
-      setShowAppsInMenuState(previous);
-      throw error;
-    } finally {
-      setShowAppsInMenuPending(false);
-    }
-  };
-
-  const handleResetToDefaults = () => {
-    if (settings) {
-      const defaultSettings = new SettingsType({
-        Expose: false,
-        Browser: false,
-        Models: "",
-        Agent: false,
-        Tools: false,
-        ContextLength: 0,
-        GPUPercent: -1,
-        AutoUpdateEnabled: true,
-      });
-      updateSettingsMutation.mutate(defaultSettings);
-    }
-  };
-
-  const handleShowAppsInMenu = (checked: boolean) => {
-    void updateShowAppsInMenuVisibility(checked)
-      .then(showSavedConfirmation)
-      .catch((error) =>
-        console.error("Failed to update menu app visibility:", error),
-      );
-  };
-
   const handleCloudUpdate = (enabled: boolean) => {
     void requestCloudUpdate(enabled)
       .then(showSavedConfirmation)
@@ -430,13 +370,11 @@ export default function Settings() {
         updateSettings: (defaultSettings) =>
           updateSettingsMutation.mutateAsync(defaultSettings),
         updateCloud: requestCloudUpdate,
-        updateShowAppsInMenu: updateShowAppsInMenuVisibility,
         resetChatGPTModels: async () =>
           (await codexModelsSettingsRef.current?.resetToDefaults()) ?? true,
         resetClaudeMappings: async () =>
           (await claudeModelsSettingsRef.current?.resetToDefaults()) ?? true,
         currentSettings: settings,
-        currentShowAppsInMenu: showAppsInMenu,
         cloudSource,
         onSaved: showSavedConfirmation,
       });
@@ -654,29 +592,6 @@ export default function Settings() {
                 </div>
               </Field>
 
-              {!isWindows && (
-                <Field>
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="flex flex-1 items-start space-x-3">
-                      <Squares2X2Icon className="mt-1 h-5 w-5 flex-shrink-0 text-black dark:text-neutral-100" />
-                      <div>
-                        <Label>Show apps in menu</Label>
-                        <Description>
-                          Show connected apps at the top of the Ollama menu.
-                        </Description>
-                      </div>
-                    </div>
-                    <div className="flex-shrink-0">
-                      <Switch
-                        checked={showAppsInMenu}
-                        disabled={showAppsInMenuPending}
-                        onChange={handleShowAppsInMenu}
-                      />
-                    </div>
-                  </div>
-                </Field>
-              )}
-
               {/* Auto Update */}
               <Field>
                 <div className="flex items-start justify-between gap-4">
@@ -845,6 +760,7 @@ export default function Settings() {
               </h2>
               <ClaudeDesktopModelsSettings
                 ref={claudeModelsSettingsRef}
+                accountKey={`${user?.id ?? "signed-out"}:${user?.plan ?? ""}:${cloudStatusKnown ? cloudDisabled : "unknown"}`}
                 includeCloudModels={
                   isAuthenticated && cloudStatusKnown && !cloudDisabled
                 }

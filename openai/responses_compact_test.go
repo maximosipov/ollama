@@ -3,11 +3,249 @@ package openai
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
 )
+
+func TestCompactionTrimPreservesProtectedState(t *testing.T) {
+	body := []byte(`{"model":"test","input":[
+		{"type":"message","role":"system","content":"system instructions"},
+		{"type":"message","role":"developer","content":"developer instructions"},
+		{"type":"message","role":"user","content":"original goal"},
+		{"type":"tool_search_call","call_id":"old","arguments":{"query":"find a tool"}},
+		{"type":"tool_search_output","call_id":"old","tools":[{"type":"namespace","name":"example","tools":[{"type":"function","name":"shell","description":"` + strings.Repeat("old output ", 1000) + `","parameters":{"type":"object"}}]}]},
+		{"type":"message","role":"assistant","content":"old result processed"},
+		{"type":"message","role":"user","content":"latest request"},
+		{"type":"function_call","call_id":"pending","name":"shell","arguments":"{}"},
+		{"type":"function_call","call_id":"latest","name":"read_image","arguments":"{}"},
+		{"type":"function_call_output","call_id":"latest","output":[{"type":"input_image","image_url":"` + compactionTestPNG + `"}]}
+	]}`)
+	plan, err := PrepareStandaloneCompaction(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed := plan.TrimForContextLimit(); removed != 2 {
+		t.Fatalf("removed %d items, want the old call/result pair", removed)
+	}
+	var refs []string
+	for _, item := range plan.items {
+		refs = append(refs, item.Ref)
+	}
+	want := []string{"item_000001", "item_000002", "item_000003", "item_000006", "item_000007", "item_000008", "item_000009", "item_000010"}
+	if !slices.Equal(refs, want) {
+		t.Fatalf("remaining references = %v, want %v", refs, want)
+	}
+	request, err := plan.SummaryRequest("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{"system instructions", "developer instructions", "original goal", "latest request", compactionTestPNG, "2 older transcript items were omitted"} {
+		if !bytes.Contains(request, []byte(marker)) {
+			t.Errorf("retry prompt missing %q", marker)
+		}
+	}
+	if bytes.Contains(request, []byte("old output")) {
+		t.Fatal("old tool output remains in retry prompt")
+	}
+	result, err := plan.Complete(compactionResponseBody(t, map[string]any{
+		"summary": "Continue the task.", "retain_item_ids": []string{},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := decodeResultPayload(t, result)
+	if !strings.Contains(payload.Summary, "2 older transcript items were omitted") {
+		t.Fatal("summary does not disclose omitted history")
+	}
+	if len(payload.Retained) != 3 || payload.Retained[0].ToolCalls[0].ID != "pending" || payload.Retained[1].ToolCalls[0].ID != "latest" || len(payload.Retained[2].Images) != 1 {
+		t.Fatalf("active tool state changed: %+v", payload.Retained)
+	}
+	if _, err := plan.Complete(compactionResponseBody(t, map[string]any{
+		"summary": "invalid selection", "retain_item_ids": []string{"item_000004"},
+	})); err == nil {
+		t.Fatal("accepted a reference removed before summarization")
+	}
+}
+
+func TestCompactionTrimPreservesPriorSummaryAndLatestItem(t *testing.T) {
+	old, err := json.Marshal(OllamaCompactionPayload{
+		Type: OllamaCompactionPayloadType, Version: OllamaCompactionPayloadVersion, Summary: "prior summary",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]any{
+		"model": "test", "input": []any{
+			ResponsesCompactionItem{Type: "compaction", EncryptedContent: string(old)},
+			map[string]any{"type": "message", "role": "user", "content": "user request"},
+			map[string]any{"type": "message", "role": "assistant", "content": strings.Repeat("older assistant text ", 500)},
+			map[string]any{"type": "message", "role": "assistant", "content": "latest assistant text"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := PrepareStandaloneCompaction(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed := plan.TrimForContextLimit(); removed != 1 {
+		t.Fatalf("removed=%d, want 1", removed)
+	}
+	request, err := plan.SummaryRequest("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{"prior summary", "user request", "latest assistant text"} {
+		if !bytes.Contains(request, []byte(marker)) {
+			t.Errorf("retry prompt missing %q", marker)
+		}
+	}
+	if removed := plan.TrimForContextLimit(); removed != 0 {
+		t.Fatalf("removed %d protected items", removed)
+	}
+}
+
+func TestCompactionTrimKeepsToolPairsAcrossInterleavedResults(t *testing.T) {
+	plan, err := PrepareStandaloneCompaction([]byte(`{"model":"test","input":[
+		{"type":"function_call","call_id":"a","name":"shell","arguments":"{}"},
+		{"type":"function_call","call_id":"b","name":"shell","arguments":"{}"},
+		{"type":"function_call_output","call_id":"b","output":"b output"},
+		{"type":"function_call_output","call_id":"a","output":"` + strings.Repeat("a output ", 1000) + `"},
+		{"type":"message","role":"assistant","content":"processed both results"}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed := plan.TrimForContextLimit(); removed != 2 {
+		t.Fatalf("removed=%d, want 2", removed)
+	}
+	if len(plan.items) != 3 || plan.items[0].Message.ToolCalls[0].ID != "b" || plan.items[1].Message.ToolCallID != "b" {
+		t.Fatal("did not preserve the other complete tool pair")
+	}
+	if _, _, err := analyzeCompactionToolState(plan.items); err != nil {
+		t.Fatalf("trim left invalid tool state: %v", err)
+	}
+}
+
+func TestCompactionPreservesStandaloneOutputs(t *testing.T) {
+	body := []byte(`{"model":"test","input":[
+		{"type":"message","role":"user","content":"Continue the task."},
+		{"type":"function_call_output","name":"handoff","namespace":"workspace.tools","output":[
+			{"type":"input_text","text":"Keep the original task instructions."},
+			{"type":"input_image","image_url":"` + compactionTestPNG + `"}
+		]},
+		{"type":"function_call_output","call_id":null,"name":"tool_search","output":"A standalone function can have this name."},
+		{"type":"message","role":"assistant","content":"` + strings.Repeat("old reasoning ", 1000) + `"},
+		{"type":"message","role":"user","content":"Latest request."}
+	]}`)
+	plan, err := PrepareStandaloneCompaction(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed := plan.TrimForContextLimit(); removed != 1 {
+		t.Fatalf("removed %d items, want only the old assistant message", removed)
+	}
+	request, err := plan.SummaryRequest("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{"Keep the original task instructions.", "workspace.tools", "handoff", compactionTestPNG} {
+		if !bytes.Contains(request, []byte(marker)) {
+			t.Errorf("summary request lost %q", marker)
+		}
+	}
+	for cycle := range 2 {
+		result, err := plan.Complete(compactionResponseBody(t, map[string]any{
+			"summary": "Continue the work.", "retain_item_ids": []string{},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := decodeResultPayload(t, result)
+		if len(payload.Retained) != 2 {
+			t.Fatalf("cycle %d: retained %d messages, want both standalone outputs", cycle, len(payload.Retained))
+		}
+		handoff, search := payload.Retained[0], payload.Retained[1]
+		if handoff.ToolName != "workspace.tools.handoff" || handoff.Content != "Keep the original task instructions." || len(handoff.Images) != 1 {
+			t.Fatalf("cycle %d: handoff changed: %+v", cycle, handoff)
+		}
+		if search.ToolName != "tool_search" || search.Content != "A standalone function can have this name." {
+			t.Fatalf("cycle %d: standalone tool_search changed: %+v", cycle, search)
+		}
+		replay, err := json.Marshal(map[string]any{"model": "test", "input": []any{result.Item}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		expanded, changed, err := ExpandResponsesCompactionInput(replay)
+		if err != nil || !changed {
+			t.Fatalf("cycle %d: changed=%v err=%v", cycle, changed, err)
+		}
+		var decoded ResponsesRequest
+		if err := json.Unmarshal(expanded, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if len(decoded.Input.Items) != 4 {
+			t.Fatalf("cycle %d: want summary pair and two standalone outputs, got %d items", cycle, len(decoded.Input.Items))
+		}
+		for i, want := range []api.Message{handoff, search} {
+			output, ok := decoded.Input.Items[i+2].(ResponsesFunctionCallOutput)
+			name := payload.StandaloneNames[i]
+			if !ok || output.CallID != "" || output.Name != name.Name || output.Namespace != name.Namespace || output.Output != want.Content {
+				t.Fatalf("cycle %d: standalone output %d lost identity or gained a call: %+v", cycle, i, decoded.Input.Items[i+2])
+			}
+		}
+		chat, err := FromResponsesRequest(decoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(chat.Messages) != 4 || chat.Messages[2].ToolName != "workspace.tools.handoff" || !bytes.Equal(chat.Messages[2].Images[0], handoff.Images[0]) {
+			t.Fatalf("cycle %d: replay changed standalone content or images: %+v", cycle, chat.Messages)
+		}
+		plan, err = PrepareStandaloneCompaction(expanded)
+		if err != nil {
+			t.Fatalf("cycle %d: cannot compact replay: %v", cycle, err)
+		}
+	}
+}
+
+func TestCompactionStandaloneOutputsDoNotRelaxPairing(t *testing.T) {
+	for _, item := range []string{
+		`{"type":"function_call_output","name":"handoff","call_id":"missing","output":"unmatched"}`,
+		`{"type":"tool_search_output","tools":[]}`,
+		`{"type":"tool_search_output","call_id":null,"tools":[]}`,
+		`{"type":"function_call_output","name":"handoff","call_id":"","output":"empty ID"}`,
+		`{"type":"function_call_output","output":"anonymous"}`,
+	} {
+		t.Run(item, func(t *testing.T) {
+			if _, err := PrepareStandaloneCompaction([]byte(`{"model":"test","input":[` + item + `]}`)); err == nil {
+				t.Fatal("accepted invalid or unmatched output")
+			}
+		})
+	}
+	// A name on a result with a call ID does not turn it into a standalone output.
+	plan, err := PrepareStandaloneCompaction([]byte(`{"model":"test","input":[
+		{"type":"function_call","call_id":"paired","name":"read","arguments":"{}"},
+		{"type":"function_call_output","call_id":"paired","name":"read","output":"ok"},
+		{"type":"message","role":"assistant","content":"Read completed."}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := plan.Complete(compactionResponseBody(t, map[string]any{
+		"summary": "Finished reading.", "retain_item_ids": []string{},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retained := decodeResultPayload(t, result).Retained; len(retained) != 0 {
+		t.Fatalf("completed pair was forced as standalone state: %+v", retained)
+	}
+}
 
 func compactionResponseBody(t *testing.T, selection map[string]any) []byte {
 	t.Helper()
@@ -366,8 +604,8 @@ func TestCompactionForcesActiveToolOutputImage(t *testing.T) {
 
 func TestCompactionRejectsUnsupportedImageSources(t *testing.T) {
 	for name, image := range map[string]string{
-		"file id":    `{"type":"input_image","detail":"auto","file_id":"file_123"}`,
-		"remote URL": `{"type":"input_image","detail":"auto","image_url":"https://example.com/image.png"}`,
+		"missing source": `{"type":"input_image","detail":"auto"}`,
+		"remote URL":     `{"type":"input_image","detail":"auto","image_url":"https://example.com/image.png"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			body := []byte(`{"model":"test","stream":true,"input":[{"type":"message","role":"user","content":[` + image + `]},{"type":"compaction_trigger"}]}`)
@@ -376,6 +614,54 @@ func TestCompactionRejectsUnsupportedImageSources(t *testing.T) {
 				t.Fatalf("requested=%v err=%v", requested, err)
 			}
 		})
+	}
+}
+
+func TestCompactionReplaysUnavailableImageNotice(t *testing.T) {
+	body := []byte(`{"model":"test","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"Keep this."},{"type":"input_image","file_id":"file_private"}]},{"role":"assistant","content":"Continue."},{"type":"compaction_trigger"}]}`)
+	original := bytes.Clone(body)
+	plan, requested, err := PrepareTriggeredCompaction(body)
+	if err != nil || !requested {
+		t.Fatalf("prepare: requested=%v err=%v", requested, err)
+	}
+	summaryRequest, err := plan.SummaryRequest("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const notice = "[This image is unavailable. Attach the image again, or continue without the image.]"
+	if !bytes.Contains(summaryRequest, []byte(notice)) || bytes.Contains(summaryRequest, []byte("file_private")) {
+		t.Fatalf("summary request does not identify the unavailable image safely: %s", summaryRequest)
+	}
+	result, err := plan.Complete(compactionResponseBody(t, map[string]any{
+		"summary": "The user supplied an unavailable image reference.", "retain_item_ids": []string{"item_000001"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := json.Marshal(map[string]any{"model": "test", "input": []any{result.Item, map[string]any{"role": "user", "content": "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expanded, changed, err := ExpandResponsesCompactionInput(request)
+	if err != nil || !changed {
+		t.Fatalf("expand: changed=%v err=%v", changed, err)
+	}
+	var replay ResponsesRequest
+	if err := json.Unmarshal(expanded, &replay); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := FromResponsesRequest(replay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retained bool
+	for _, msg := range chat.Messages {
+		if msg.Content == "Keep this.\n\n"+notice+"\n\n" && len(msg.Images) == 0 {
+			retained = true
+		}
+	}
+	if !retained || chat.Messages[len(chat.Messages)-1].Content != "hi" || !bytes.Equal(body, original) {
+		t.Fatalf("notice, follow-up or original history changed: %+v", chat.Messages)
 	}
 }
 
@@ -601,11 +887,35 @@ func TestExpandResponsesCompactionInputPreservesCodexRetainedPrefix(t *testing.T
 	}
 }
 
-func TestExpandResponsesCompactionInputRejectsForeignPayload(t *testing.T) {
-	body := []byte(`{"model":"test","input":[{"type":"compaction","encrypted_content":"opaque-provider-state"}]}`)
-	_, changed, err := ExpandResponsesCompactionInput(body)
-	if changed || err == nil || !strings.Contains(err.Error(), "not an Ollama payload") {
-		t.Fatalf("changed=%v err=%v", changed, err)
+// Accepting retained items does not mean a foreign checkpoint was recovered.
+// Each destination is responsible for validating the retained item schemas.
+func TestExpandResponsesCompactionInputRequiresRemainingItems(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		remaining string
+		wantErr   bool
+	}{
+		{"no remaining items", "", true},
+		{"only foreign checkpoints", `,{"type":"compaction","encrypted_content":"other-provider"}`, true},
+		{"Codex retained user", `,{"role":"user","content":"continue"}`, false},
+		{"search metadata only", `,{"type":"web_search_call","id":"ws_1","status":"completed"}`, false},
+		{"encrypted reasoning only", `,{"type":"reasoning","summary":[],"encrypted_content":"opaque"}`, false},
+		{"empty message", `,{"role":"user","content":" "}`, false},
+		{"empty routed agent message", `,{"type":"agent_message","author":"worker","recipient":"root","content":[]}`, false},
+		{"orphan empty tool result", `,{"type":"function_call_output","call_id":"missing-call","output":""}`, false},
+		{"incomplete tool definition", `,{"type":"tool_search_output","tools":[{}]}`, false},
+		{"provider call", `,{"type":"shell_call","call_id":"call_1","action":{"commands":["true"]}}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(`{"model":"test","input":[{"type":"compaction","encrypted_content":"opaque-provider-state"}` + tt.remaining + `]}`)
+			_, changed, err := ExpandResponsesCompactionInput(body)
+			if (err != nil) != tt.wantErr || changed == tt.wantErr {
+				t.Errorf("expand: changed=%v err=%v, wantErr=%v", changed, err, tt.wantErr)
+			}
+			if tt.wantErr && (err == nil || !strings.Contains(err.Error(), "resend conversation history")) {
+				t.Errorf("expected empty-history recovery error, got %v", err)
+			}
+		})
 	}
 }
 
@@ -651,8 +961,24 @@ func TestCompactionStreamContainsExactlyOneCompletedItem(t *testing.T) {
 	result := ResponsesCompactionResult{Item: ResponsesCompactionItem{Type: "compaction", EncryptedContent: `{"type":"ollama_compaction","version":1}`}}
 	events := NewResponsesCompactionStreamEvents("resp_1", "test", result)
 	var done, completed int
+	var createdAt int64
 	for _, event := range events {
 		switch event.Event {
+		case "response.created", "response.in_progress", "response.completed":
+			data := event.Data.(map[string]any)
+			response := data["response"].(map[string]any)
+			timestamp := response["created_at"].(int64)
+			if timestamp == 0 {
+				t.Fatalf("%s has zero created_at", event.Event)
+			}
+			if createdAt == 0 {
+				createdAt = timestamp
+			} else if timestamp != createdAt {
+				t.Fatalf("%s created_at = %d, want %d", event.Event, timestamp, createdAt)
+			}
+			if event.Event == "response.completed" {
+				completed++
+			}
 		case "response.output_item.done":
 			done++
 			data := event.Data.(map[string]any)
@@ -660,11 +986,36 @@ func TestCompactionStreamContainsExactlyOneCompletedItem(t *testing.T) {
 			if item.Type != "compaction" {
 				t.Fatalf("unexpected item: %+v", item)
 			}
-		case "response.completed":
-			completed++
 		}
 	}
 	if done != 1 || completed != 1 {
 		t.Fatalf("done=%d completed=%d events=%+v", done, completed, events)
+	}
+}
+
+func TestCompactionMessageAgentMessage(t *testing.T) {
+	var item ResponsesAgentMessageInput
+	err := json.Unmarshal([]byte(`{
+		"type": "agent_message",
+		"author": "/root",
+		"recipient": "/root/worker",
+		"content": [
+			{"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"},
+			{"type": "encrypted_content", "encrypted_content": "analyze the parser"},
+			{"type": "input_image", "file_id": "file_stale", "image_url": "data:image/png;base64,Zml4dHVyZQ=="}
+		]
+	}`), &item)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg, kind, err := compactionMessage(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := AgentMessageEnvelopeFormat + "Message Type: NEW_TASK\nPayload:\nanalyze the parser"
+	want = fmt.Sprintf(want, "/root", "/root/worker")
+	if kind != "message" || msg.Role != "user" || msg.Content != want || len(msg.Images) != 1 || string(msg.Images[0]) != "fixture" {
+		t.Fatalf("kind=%q msg=%#v", kind, msg)
 	}
 }

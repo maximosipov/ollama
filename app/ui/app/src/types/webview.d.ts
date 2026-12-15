@@ -62,9 +62,11 @@ interface ClaudeDesktopActionResult {
 }
 
 interface CodexDesktopStatus {
+  used?: boolean;
   supported: boolean;
   installed: boolean;
   connected: boolean;
+  disconnectPending?: boolean;
   running: boolean;
   model?: string;
   models?: string[];
@@ -129,7 +131,6 @@ declare global {
     drag?: () => void;
     doubleClick?: () => void;
     activateOllama?: () => void;
-    getClaudeDesktopStatus?: () => Promise<ClaudeDesktopStatus>;
     getClaudeDesktopConnectionSummary?: () => Promise<ClaudeDesktopStatus>;
     getClaudeDesktopRequestCount?: () => Promise<number>;
     setClaudeDesktopConnected?: (
@@ -138,6 +139,7 @@ declare global {
     ) => Promise<ClaudeDesktopActionResult>;
     prepareClaudeDesktopConnection?: () => Promise<ClaudeDesktopActionResult>;
     openClaudeDesktop?: () => Promise<string>;
+    markCodexDesktopIntegrationUsed?: () => Promise<string>;
     getCodexDesktopStatus?: () => Promise<CodexDesktopStatus>;
     getCodexDesktopRequestCount?: () => Promise<number>;
     setCodexDesktopConnected?: (
@@ -145,15 +147,12 @@ declare global {
       restartConfirmed: boolean,
     ) => Promise<CodexDesktopActionResult>;
     installCodexDesktop?: () => Promise<CodexDesktopInstallResult>;
-    getCodexDesktopModelsSettings?: () => Promise<CodexDesktopModelsSettingsResult>;
     applyCodexDesktopModels?: (
       models: string[],
       restartConfirmed: boolean,
     ) => Promise<CodexDesktopModelsSettingsResult>;
     resetCodexDesktopModels?: () => Promise<CodexDesktopModelsSettingsResult>;
     installClaudeDesktop?: () => Promise<ClaudeDesktopInstallResult>;
-    getShowAppsInMenu?: () => Promise<boolean>;
-    setShowAppsInMenu?: (visible: boolean) => Promise<void>;
     applyClaudeDesktopMappings?: (
       mappings: Record<string, string>,
       restartConfirmed: boolean,

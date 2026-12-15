@@ -84,10 +84,12 @@ func TestGetDevicesEnvFiltersVisibleDevices(t *testing.T) {
 			want: "0,2",
 		},
 		{
+			// mac-radeon-ai: Vulkan selects by the post-filter, Vulkan-relative ID,
+			// not the CPU-inclusive FilterID (see updateVisibleDevicesEnv).
 			name: "single Vulkan",
 			gpus: []DeviceInfo{{DeviceID: DeviceID{Library: "Vulkan", ID: "0"}, FilterID: "1"}},
 			key:  "GGML_VK_VISIBLE_DEVICES",
-			want: "1",
+			want: "0",
 		},
 		{
 			name: "multiple Vulkan",

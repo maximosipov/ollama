@@ -25,7 +25,7 @@ below), plus two desktop UI features:
 
 The GPU correctness and performance work itself lives in the
 [llama.cpp fork](https://github.com/maximosipov/llama.cpp/tree/macbook-pro-2019-radeon-5500m-4gb),
-whose commits step 1a cherry-picks into the runner ollama builds.
+whose commits step 1a applies, as patches, to the runner ollama builds.
 
 ## Why Vulkan, not Metal
 
@@ -65,50 +65,46 @@ master moves fast, those compat patches do **not** apply cleanly against the
 fork's `macbook-pro-2019-radeon-5500m-4gb` branch tip — a few days of upstream
 drift in `llama-model-loader.cpp` is enough to break the match.
 
-So: check out ollama's pinned commit and cherry-pick the fix commits onto it,
+So: check out ollama's pinned commit and apply the fix patches onto it,
 rather than branching from the fork's tip.
 
 ```sh
-git clone --branch macbook-pro-2019-radeon-5500m-4gb https://github.com/maximosipov/llama.cpp.git llama.cpp-radeon
 git clone --branch macbook-pro-2019-radeon-5500m-4gb https://github.com/maximosipov/ollama.git ollama-radeon
 
+LLAMA_TAG="$(cat ollama-radeon/LLAMA_CPP_VERSION)"
+git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp.git llama.cpp-radeon
 cd llama.cpp-radeon
-LLAMA_TAG="$(cat ../ollama-radeon/LLAMA_CPP_VERSION)"
-LLAMA_SHA="$(git ls-remote https://github.com/ggml-org/llama.cpp.git "refs/tags/$LLAMA_TAG" | cut -f1)"
-git fetch https://github.com/ggml-org/llama.cpp.git "$LLAMA_SHA"
-git checkout -b radeon-for-ollama "$LLAMA_SHA"
 
-# The fix commits from the macbook-pro branch, oldest first. Explicit SHAs -- a
-# commit-message grep is not safe here, upstream llama.cpp history has its own
-# unrelated "vulkan: fix ..." commits that would also match. If a future
-# LLAMA_CPP_VERSION bump makes these stop applying, the changes are narrow
-# (ggml-vulkan.cpp + 3 .comp shaders) -- diff them by hand and re-apply.
-git cherry-pick 7847fca13 595936bcd a91f29c5f \
-                acb45b872 8cbd19056 8e8d7fb26 16ea5d8e7 e629266a1 2707498b9
+# The Vulkan fixes ship with this branch as patches in llama/radeon/, oldest first.
+# If a future LLAMA_CPP_VERSION bump makes them stop applying, the changes are narrow
+# (ggml-vulkan.cpp + 3 .comp shaders) -- re-apply them by hand.
+git am ../ollama-radeon/llama/radeon/*.patch
 git submodule update --init --recursive --depth 1
 cd ..
 
 cp -R llama.cpp-radeon llama.cpp-radeon-ollama
-( cd llama.cpp-radeon-ollama && \
-  git apply ../ollama-radeon/llama/compat/*.patch ../ollama-radeon/llama/compat/models/*.patch )
+( cd llama.cpp-radeon-ollama && git apply ../ollama-radeon/llama/compat/001-llama-cpp-hooks.patch )
 ```
 
-What those nine commits are, in order:
+What those ten patches are, in order (`llama/radeon/0200-*` … `0209-*`):
 
 | Commit | What it does |
 |---|---|
-| `7847fca13` | matmul subgroup correctness on MoltenVK (RDNA1 + older Intel iGPUs) |
-| `595936bcd` | NaN `SSM_SCAN` / `GATED_DELTA_NET` — hybrid/state-space models |
-| `a91f29c5f` | diagnostic env knobs (opt-in, no default change) |
-| `acb45b872` | disable subgroup clustered ops — fixes the q8_1 activation quantizer |
-| `8cbd19056` | enable emulated integer dot for matmul: **+68% prefill** |
-| `8e8d7fb26` | flash-attention subgroup diagnostic knob (superseded by the next one) |
-| `16ea5d8e7` | **run flash attention on the GPU** — it was silently falling back to CPU |
-| `e629266a1` | guard the broken q8_0 `mul_mat_vecq` path |
-| `2707498b9` | trust MoltenVK subgroups from 1.4.2 onwards |
+| `0200` | matmul subgroup correctness on MoltenVK (RDNA1 + older Intel iGPUs) |
+| `0201` | NaN `SSM_SCAN` / `GATED_DELTA_NET` — hybrid/state-space models |
+| `0202` | diagnostic env knobs (opt-in, no default change) |
+| `0203` | disable subgroup clustered ops — fixes the q8_1 activation quantizer |
+| `0204` | enable emulated integer dot for matmul: +68% prefill on older llama.cpp, slower on current pins, so the run env turns it off |
+| `0205` | flash-attention subgroup diagnostic knob (superseded by the next one) |
+| `0206` | **run flash attention on the GPU** — it was silently falling back to CPU |
+| `0207` | guard the broken q8_0 `mul_mat_vecq` path |
+| `0208` | trust MoltenVK subgroups from 1.4.2 onwards |
+| `0209` | keep q8_0 off the flash-attention MMQ path |
 
-Verified: all nine cherry-pick cleanly onto `b10091`, and ollama's compat patches
-still apply on top.
+Verified on 2026-12-12: all ten apply with `git am` onto `b13085`, ollama's compat patch
+applies on top, and the result is what the build below was tested with. They are the
+llama.cpp fork's rebased commits (`radeon-rebased-2026-12-11`, on `2fff9e6ba`),
+exported so that this recipe does not depend on that branch being published.
 
 ### 1b. Build
 
@@ -131,9 +127,12 @@ export VULKAN_SDK="$PWD/vulkan-sdk"
 
 export OLLAMA_LLAMA_CPP_SOURCE="$PWD/../llama.cpp-radeon-ollama"
 
+# The source above is already patched; without SKIP_COMPAT_PATCH ollama neither applies
+# the patch to an OLLAMA_LLAMA_CPP_SOURCE tree nor links the compat sources.
 cmake -B build \
   -DOLLAMA_LLAMA_BACKENDS="vulkan" \
   -DGGML_METAL=OFF \
+  -DOLLAMA_LLAMA_CPP_SKIP_COMPAT_PATCH=ON \
   -DCMAKE_BUILD_TYPE=Release
 
 cmake --build build --config Release --parallel "$(sysctl -n hw.ncpu)"
@@ -157,6 +156,7 @@ export VK_ICD_FILENAMES="$(brew --prefix)/opt/molten-vk/etc/vulkan/icd.d/MoltenV
 export DYLD_LIBRARY_PATH="$(brew --prefix)/opt/molten-vk/lib:$(brew --prefix)/opt/vulkan-loader/lib:${DYLD_LIBRARY_PATH:-}"
 export OLLAMA_VULKAN=1
 export GGML_VK_VISIBLE_DEVICES=0       # see "load-bearing" note above — pin the discrete GPU
+export GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1  # the fork's emulated int dot is 1.5-3x slower prefill on current llama.cpp
 export OLLAMA_FLASH_ATTENTION=1        # see below — this reverses the old advice
 export OLLAMA_IMAGE_MIN_TOKENS=512     # vision models only
 export OLLAMA_HOST=127.0.0.1:11434     # or any port that doesn't collide with another install
